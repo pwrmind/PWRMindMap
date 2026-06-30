@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <title>Keyboard-First MindMap</title>
+  <style>
+    body {
+      margin: 0;
+      overflow: hidden;
+      background-color: #0b0d13;
+      font-family: monospace;
+      color: #fff;
+    }
+    #app {
+      width: 100vw;
+      height: 100vh;
+      position: relative;
+    }
+    .instructions {
+      position: absolute;
+      top: 15px;
+      left: 15px;
+      background: rgba(20, 24, 35, 0.85);
+      padding: 15px;
+      border-radius: 6px;
+      border: 1px solid #223147;
+      font-size: 12px;
+      line-height: 1.6;
+      z-index: 10;
+      user-select: none;
+    }
+    .instructions span {
+      color: #00f3ff;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div class="instructions">
+    <span>Управление клавиатурой:</span><br>
+    • Кликните на узел для выбора<br>
+    • <span>Стрелочки</span> — перемещение фокуса<br>
+    • <span>Tab</span> — создать дочерний узел<br>
+    • <span>Enter</span> — создать соседний узел<br>
+    • <span>Esc</span> — завершить редактирование<br>
+    • <span>Delete / Backspace</span> — удалить узел
+  </div>
+
+  <div id="app">
+    <mind-map-canvas id="canvas"></mind-map-canvas>
+  </div>
+
+  <script type="module">
+    // =========================================================================
+    // 1. ГЛОБАЛЬНОЕ СОСТОЯНИЕ И АВТО-ВЫРАВНИВАНИЕ (MODEL)
+    // =========================================================================
+    const state = {
+      selectedNodeId: "root",
+      nodes: {
+        "root": {
+          id: "root",
+          parentId: null,
+          text: "Главная идея",
+          x: 100,
+          y: 300,
+          children: []
+        }
+      }
+    };
+
+    const store = new Proxy(state, {
+      set(target, property, value) {
+        target[property] = value;
+        document.dispatchEvent(
+          new CustomEvent("store-render", { detail: { property, value } })
+        );
+        return true;
+      }
+    });
+
+    const actions = {
+      selectNode(id) {
+        store.selectedNodeId = id;
+      },
+
+      // Создание дочернего узла (Tab)
+      addChildNode(parentId) {
+        const parent = store.nodes[parentId];
+        if (!parent) return;
+
+        const newId = "node-" + Date.now();
+        const newNode = {
+          id: newId,
+          parentId: parentId,
+          text: "Новая ветка",
+          x: parent.x + 220,
+          y: parent.y,
+          children: []
+        };
+
+        store.nodes[newId] = newNode;
+        parent.children.push(newId);
+
+        this.recalculateLayout();
+        store.selectedNodeId = newId;
+      },
+
+      // Создание соседнего узла (Enter)
+      addSiblingNode(currentId) {
+        const current = store.nodes[currentId];
+        if (!current || !current.parentId) return; // У корня нет соседей
+        this.addChildNode(current.parentId);
+      },
+
+      updateNodeText(id, text) {
+        if (store.nodes[id]) {
+          store.nodes[id].text = text;
+          // Триггерим рендер без изменения структуры
+          document.dispatchEvent(
+            new CustomEvent("store-render", { detail: { property: "text" } })
+          );
+        }
+      },
+
+      // Удаление узла и всех его потомков
+      deleteNode(id) {
+        if (id === "root") return; // Корень удалять нельзя
+
+        const node = store.nodes[id];
+        if (!node) return;
+
+        // Рекурсивно собираем все id поддерева
+        const idsToRemove = new Set();
+        const collect = (nodeId) => {
+          idsToRemove.add(nodeId);
+          const n = store.nodes[nodeId];
+          if (n && n.children) {
+            n.children.forEach(collect);
+          }
+        };
+        collect(id);
+
+        // Удаляем из родительского children
+        if (node.parentId) {
+          const parent = store.nodes[node.parentId];
+          parent.children = parent.children.filter(childId => childId !== id);
+        }
+
+        // Удаляем сами объекты
+        idsToRemove.forEach(rid => delete store.nodes[rid]);
+
+        // Если удалённый узел был выделен, переводим фокус на родителя
+        if (store.selectedNodeId === id || idsToRemove.has(store.selectedNodeId)) {
+          store.selectedNodeId = node.parentId || "root";
+        }
+
+        this.recalculateLayout();
+        // Принудительно вызываем обновление хранилища
+        store.nodes = { ...store.nodes };
+      },
+
+      // Рекурсивный расчёт вертикальных позиций (Auto-Layout)
+      recalculateLayout() {
+        const getBranchHeight = (id) => {
+          const node = store.nodes[id];
+          if (!node.children || node.children.length === 0) return 80; // высота узла + отступ
+          return node.children.reduce(
+            (acc, childId) => acc + getBranchHeight(childId),
+            0
+          );
+        };
+
+        const layoutNode = (id, currentY) => {
+          const node = store.nodes[id];
+          if (!node.parentId) {
+            // Корень всегда по центру
+            node.y = 300;
+          }
+
+          let childYTop = node.y - getBranchHeight(id) / 2;
+
+          node.children.forEach((childId) => {
+            const child = store.nodes[childId];
+            const branchHeight = getBranchHeight(childId);
+
+            child.x = node.x + 240; // фиксированный шаг вправо
+            child.y = childYTop + branchHeight / 2;
+
+            childYTop += branchHeight;
+            layoutNode(childId, child.y);
+          });
+        };
+
+        layoutNode("root", 300);
+      },
+
+      // Навигация стрелочками
+      moveFocus(direction) {
+        const current = store.nodes[store.selectedNodeId];
+        if (!current) return;
+
+        if (direction === "Right" && current.children.length > 0) {
+          store.selectedNodeId = current.children[0];
+        } else if (direction === "Left" && current.parentId) {
+          store.selectedNodeId = current.parentId;
+        } else if (
+          (direction === "Down" || direction === "Up") &&
+          current.parentId
+        ) {
+          const parent = store.nodes[current.parentId];
+          const index = parent.children.indexOf(current.id);
+          const nextIndex = direction === "Down" ? index + 1 : index - 1;
+
+          if (nextIndex >= 0 && nextIndex < parent.children.length) {
+            store.selectedNodeId = parent.children[nextIndex];
+          }
+        }
+      }
+    };
+
+    // =========================================================================
+    // 2. ВЕБ-КОМПОНЕНТ: ХОЛСТ И ДИНАМИЧЕСКИЕ СВЯЗИ
+    // =========================================================================
+    class MindMapCanvas extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: "open" });
+        this._panX = 0;
+        this._panY = 0;
+      }
+
+      connectedCallback() {
+        document.addEventListener("store-render", () => this.render());
+
+        // Глобальные клавиатурные сокращения
+        window.addEventListener("keydown", (e) => {
+          // Если фокус в поле ввода, не перехватываем системные клавиши, кроме Escape/Enter
+          if (
+            e.target.tagName === "INPUT" &&
+            e.key !== "Escape" &&
+            e.key !== "Enter"
+          )
+            return;
+
+          if (e.key === "Tab") {
+            e.preventDefault();
+            actions.addChildNode(store.selectedNodeId);
+          } else if (e.key === "Enter") {
+            e.preventDefault();
+            if (e.target.tagName === "INPUT") {
+              e.target.blur();
+            } else {
+              actions.addSiblingNode(store.selectedNodeId);
+            }
+          } else if (e.key === "Escape") {
+            if (e.target.tagName === "INPUT") e.target.blur();
+          } else if (e.key === "Delete" || e.key === "Backspace") {
+            // Не удаляем, если пользователь стирает текст в инпуте
+            if (e.target.tagName === "INPUT") return;
+            e.preventDefault();
+            actions.deleteNode(store.selectedNodeId);
+          } else if (e.key.startsWith("Arrow")) {
+            e.preventDefault();
+            const dir = e.key.replace("Arrow", "");
+            actions.moveFocus(dir);
+          }
+        });
+
+        // Панорамирование холста правой кнопкой мыши
+        this.addEventListener("mousedown", (e) => {
+          if (e.button === 2) {
+            e.preventDefault();
+            const startX = e.clientX - this._panX;
+            const startY = e.clientY - this._panY;
+
+            const onMouseMove = (moveEvent) => {
+              this._panX = moveEvent.clientX - startX;
+              this._panY = moveEvent.clientY - startY;
+              this._updateTransform();
+            };
+
+            const onMouseUp = () => {
+              document.removeEventListener("mousemove", onMouseMove);
+              document.removeEventListener("mouseup", onMouseUp);
+            };
+
+            document.addEventListener("mousemove", onMouseMove);
+            document.addEventListener("mouseup", onMouseUp);
+          }
+        });
+
+        this.addEventListener("contextmenu", (e) => e.preventDefault());
+
+        this.render();
+      }
+
+      _updateTransform() {
+        const container = this.shadowRoot.querySelector(".scene");
+        if (container) {
+          container.style.transform = `translate(${this._panX}px, ${this._panY}px)`;
+        }
+      }
+
+      render() {
+        this.shadowRoot.innerHTML = `
+          <style>
+            .scene {
+              width: 100%;
+              height: 100%;
+              position: absolute;
+              background: radial-gradient(#223147 1px, transparent 1px);
+              background-size: 30px 30px;
+              will-change: transform;
+            }
+            svg {
+              position: absolute;
+              width: 100%;
+              height: 100%;
+              top: 0;
+              left: 0;
+              pointer-events: none;
+            }
+            path {
+              fill: none;
+              stroke: #223147;
+              stroke-width: 2;
+            }
+          </style>
+          <div class="scene">
+            <svg id="links-svg"></svg>
+            <div id="nodes-container"></div>
+          </div>
+        `;
+
+        const container = this.shadowRoot.querySelector("#nodes-container");
+        const svg = this.shadowRoot.querySelector("#links-svg");
+
+        // Очистка предыдущего рендера
+        container.innerHTML = "";
+        svg.innerHTML = "";
+
+        // Отрисовка узлов
+        Object.values(store.nodes).forEach((node) => {
+          const el = document.createElement("mind-node");
+          el.setAttribute("node-id", node.id);
+          el.setAttribute("text", node.text);
+          el.setAttribute("x", node.x);
+          el.setAttribute("y", node.y);
+          if (store.selectedNodeId === node.id) {
+            el.setAttribute("selected", "true");
+          }
+          container.appendChild(el);
+
+          // Отрисовка связей от родителя к текущему узлу
+          if (node.parentId) {
+            const parent = store.nodes[node.parentId];
+            if (!parent) return;
+
+            // Координаты с учётом размера блока (ширина ~180px, высота ~50px)
+            const startX = parent.x + 180;
+            const startY = parent.y + 20;
+            const endX = node.x;
+            const endY = node.y + 20;
+
+            const path = document.createElementNS(
+              "http://www.w3.org/2000/svg",
+              "path"
+            );
+            const d = `M ${startX} ${startY} C ${(startX + endX) / 2} ${startY}, ${(startX + endX) / 2} ${endY}, ${endX} ${endY}`;
+            path.setAttribute("d", d);
+
+            // Подсветка активной связи
+            if (store.selectedNodeId === node.id) {
+              path.style.stroke = "#00f3ff";
+              path.style.strokeWidth = "3";
+            }
+
+            svg.appendChild(path);
+          }
+        });
+
+        // Применяем текущий сдвиг панорамирования
+        this._updateTransform();
+      }
+    }
+    customElements.define("mind-map-canvas", MindMapCanvas);
+
+    // =========================================================================
+    // 3. ВЕБ-КОМПОНЕНТ: АТОМАРНЫЙ УЗЕЛ КАРТЫ
+    // =========================================================================
+    class MindNode extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: "open" });
+      }
+
+      static get observedAttributes() {
+        return ["selected", "text", "x", "y"];
+      }
+
+      connectedCallback() {
+        this.render();
+        const input = this.shadowRoot.querySelector("input");
+
+        // Выбор узла кликом
+        this.addEventListener("mousedown", (e) => {
+          e.stopPropagation();
+          actions.selectNode(this.getAttribute("node-id"));
+        });
+
+        // Двойной клик — редактирование
+        this.addEventListener("dblclick", () => input.focus());
+
+        input.addEventListener("input", (e) => {
+          actions.updateNodeText(this.getAttribute("node-id"), e.target.value);
+        });
+
+        // Автофокус на только что созданном узле
+        if (
+          this.hasAttribute("selected") &&
+          this.getAttribute("text") === "Новая ветка"
+        ) {
+          setTimeout(() => {
+            input.focus();
+            input.select();
+          }, 50);
+        }
+      }
+
+      attributeChangedCallback(name) {
+        if (name === "x" || name === "y") {
+          this.style.transform = `translate(${this.getAttribute("x")}px, ${this.getAttribute("y")}px)`;
+        }
+        if (name === "selected" || name === "text") {
+          // Быстрое обновление стиля без полной перерисовки
+          if (this.shadowRoot.querySelector(".node-body")) {
+            this.render();
+          }
+        }
+      }
+
+      render() {
+        const text = this.getAttribute("text") || "";
+        const isSelected = this.hasAttribute("selected");
+
+        this.shadowRoot.innerHTML = `
+          <style>
+            :host {
+              position: absolute;
+              left: 0;
+              top: 0;
+              width: 180px;
+              will-change: transform;
+              transition: transform 0.2s cubic-bezier(0.25, 1, 0.5, 1);
+              cursor: pointer;
+            }
+            .node-body {
+              padding: 10px;
+              background: #161b26;
+              border: 2px solid ${isSelected ? "#00f3ff" : "#223147"};
+              border-radius: 6px;
+              box-shadow: ${
+                isSelected ? "0 0 15px rgba(0,243,255,0.4)" : "none"
+              };
+            }
+            input {
+              background: transparent;
+              border: none;
+              color: white;
+              width: 100%;
+              font-family: monospace;
+              font-size: 14px;
+              outline: none;
+            }
+          </style>
+          <div class="node-body">
+            <input type="text" value="${text.replace(/"/g, '&quot;')}">
+          </div>
+        `;
+      }
+    }
+    customElements.define("mind-node", MindNode);
+  </script>
+</body>
+</html>
